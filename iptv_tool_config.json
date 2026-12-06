@@ -1,5 +1,5 @@
 {
     "path": "vn.m3u",
-    "vtv_proxy": "http://42.116.226.92:8080",
-    "tv360_proxy": "socks5://180.148.4.168:1080"
+    "vtv_proxy": "",
+    "tv360_proxy": ""
 }
