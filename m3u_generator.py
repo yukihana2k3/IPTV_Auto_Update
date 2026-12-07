@@ -1,6 +1,7 @@
 import os
 import re
 import requests
+from concurrent.futures import ThreadPoolExecutor, as_completed
 
 def load_old_m3u_links(filepath):
     old_links = {}
@@ -12,6 +13,7 @@ def load_old_m3u_links(filepath):
         for line in lines:
             line = line.strip()
             if line.startswith("#EXTINF"):
+                current_name, current_group, current_logo = None, "Khác", ""
                 parts = line.split(',')
                 if len(parts) > 1: 
                     current_name = parts[-1].strip()
@@ -56,7 +58,8 @@ def check_link_is_alive(url, proxy_ip=None, protocol="http"):
     headers = {"User-Agent": "VLC/3.0.16 LibVLC/3.0.16"}
     proxies = None
     if proxy_ip:
-        proxies = {"http": f"{protocol}://{proxy_ip}", "https": f"{protocol}://{proxy_ip}"}
+        req_proto = "socks5h" if protocol == "socks5" else protocol
+        proxies = {"http": f"{req_proto}://{proxy_ip}", "https": f"{req_proto}://{proxy_ip}"}
     try:
         response = requests.get(url, headers=headers, proxies=proxies, timeout=5, stream=True)
         return response.status_code == 200
@@ -64,15 +67,29 @@ def check_link_is_alive(url, proxy_ip=None, protocol="http"):
         return False
 
 def find_proxy_for_streaming(master_link, exclude_set, vn_proxies, logger):
-    logger("   [Ping Nội Suy] 🔄 Đang tìm Proxy có khả năng Stream (Ping test nghiệm thu VTV)...")
-    for proxy_data in vn_proxies:
-        ip_port = proxy_data['ip']
-        protocol = proxy_data['protocol']
-        if ip_port in exclude_set: continue
-
-        if check_link_is_alive(master_link, ip_port, protocol):
-            logger(f"      -> ✅ Bắt được Proxy Stream tốt: {ip_port} ({protocol.upper()})")
-            return ip_port, protocol
+    candidates = [p for p in vn_proxies if p['ip'] not in exclude_set]
+    if not candidates:
+        return None, "http"
+    logger(f"   [Ping Nội Suy] 🔄 Đang kiểm tra song song {len(candidates)} Proxy có khả năng Stream...")
+    executor = ThreadPoolExecutor(max_workers=min(20, len(candidates)))
+    try:
+        future_map = {
+            executor.submit(check_link_is_alive, master_link, p['ip'], p['protocol']): p
+            for p in candidates
+        }
+        for future in as_completed(future_map):
+            proxy_data = future_map[future]
+            try:
+                if future.result():
+                    ip_port = proxy_data['ip']
+                    protocol = proxy_data['protocol']
+                    logger(f"      -> ✅ Bắt được Proxy Stream tốt: {ip_port} ({protocol.upper()})")
+                    executor.shutdown(wait=False, cancel_futures=True)
+                    return ip_port, protocol
+            except Exception:
+                continue
+    finally:
+        executor.shutdown(wait=False, cancel_futures=True)
     return None, "http"
 
 def verify_sctv_link_with_proxy(target_link, master_link, ch_name, proxy_state, vn_proxies, use_auto_proxy, logger):
@@ -213,6 +230,7 @@ def generate_m3u(vtv_master_link, master_channels_list, file_path, vn_proxies, u
             logger(f"      -> ❌ BÓ TAY: Toàn bộ {len(vtv_master_pool)} Khuôn mẫu VTV đều không mở được SCTV.")
 
     m3u_content = "#EXTM3U\n"
+    valid_link_count = 0
     for ch in master_channels_list:
         if ch.get('skip') and not ch.get('m3u8_link'): continue 
         
@@ -223,6 +241,7 @@ def generate_m3u(vtv_master_link, master_channels_list, file_path, vn_proxies, u
         if ch.get('m3u8_link') and ch['source'] != 'fallback_only':
              m3u_content += extinf_line
              m3u_content += f"{ch['m3u8_link']}\n"
+             valid_link_count += 1
              continue
 
         # BUSINESS RULE: 5. TRIỂN KHAI HÀNG LOẠT (Dùng Khuôn Vàng áp dụng cho SCTV)
@@ -243,27 +262,36 @@ def generate_m3u(vtv_master_link, master_channels_list, file_path, vn_proxies, u
             if verify_sctv_link_with_proxy(new_link, golden_template_link, ch_name, proxy_state, vn_proxies, use_auto_proxy, logger):
                 m3u_content += extinf_line
                 m3u_content += f"{new_link}\n"
+                valid_link_count += 1
             else:
                 logger(f"      -> ❌ Kênh {ch_name} đã CHẾT THẬT SỰ trên Server (Đã loại bỏ khỏi danh sách).")
                 
         elif ch['source'] in ('vtvgo_dynamic', 'tv360_dynamic'):
-            error_info = ch.get('error_msg', 'Không rõ')
+            error_info = ch.get('error_msg') or 'Không rõ'
             m3u_content += extinf_line
-            m3u_content += f"# Lỗi: {error_info} | Link test: {ch['url']}\n"
+            m3u_content += f"# Lỗi: {error_info} | Link test: {ch.get('url', '')}\n"
         
         elif ch['source'] == 'fallback_only':
+            if not ch.get('m3u8_link'):
+                continue
             is_sctv = 'sctv' in group_name.lower() or 'sctv' in ch_name.lower()
             if is_sctv and golden_template_link:
                 # Vẫn dùng Khuôn Vàng để kiểm tra Proxy Ping cho Fallback
                 if verify_sctv_link_with_proxy(ch['m3u8_link'], golden_template_link, ch_name, proxy_state, vn_proxies, use_auto_proxy, logger):
                     m3u_content += extinf_line
                     m3u_content += f"{ch['m3u8_link']}\n"
+                    valid_link_count += 1
             else:
                 m3u_content += extinf_line
                 m3u_content += f"{ch['m3u8_link']}\n"
+                valid_link_count += 1
         
+    if valid_link_count == 0 and os.path.exists(file_path) and os.path.getsize(file_path) > 20:
+        logger(f"⚠️ Không thu thập được kênh nào hợp lệ (0 kênh). Giữ nguyên file M3U cũ tại: {file_path}")
+        return
+
     try:
-        logger(f"\n   [Debug] Đang tiến hành ghi file vào đường dẫn: {file_path}")
+        logger(f"\n   [Debug] Đang tiến hành ghi file vào đường dẫn: {file_path} ({valid_link_count} kênh hợp lệ)")
         dir_name = os.path.dirname(file_path)
         if dir_name: 
             os.makedirs(dir_name, exist_ok=True)

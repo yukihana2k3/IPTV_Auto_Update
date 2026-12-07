@@ -236,8 +236,8 @@ def _handle_proxy_exhaustion(driver, platform, exclude_set, current_proxy_ip, cu
             channels[rewind_idx]['error_msg'] = None
         return driver, new_proxy_ip, new_protocol, start_rewind, 0
     else:
-        logger(f"[{platform.upper()}/Proxy] - [EXHAUSTED] - Kho IP cạn kiệt. Tiếp tục cào bằng Fallback...")
-        return driver, current_proxy_ip, current_protocol, current_idx + 1, 0
+        logger(f"[{platform.upper()}/Proxy] - [EXHAUSTED] - Kho IP cạn kiệt. Chuyển toàn bộ kênh còn lại sang Fallback...")
+        return driver, None, current_protocol, current_idx + 1, 0
 
 def scan_channels_with_rotation(driver, channels, platform, old_links_dict, exclude_set, current_proxy_ip, current_protocol, proxy_stats, vn_proxies, use_auto_proxy, logger):
     i = 0
@@ -308,9 +308,27 @@ def scan_channels_with_rotation(driver, channels, platform, old_links_dict, excl
                 logger(f"[{platform.upper()}/Scanner] - [FAILED] - Thất bại hoàn toàn (Không có file cũ).")
 
             if consecutive_fails >= 3:
-                driver, current_proxy_ip, current_protocol, i, consecutive_fails = _handle_proxy_exhaustion(
-                    driver, platform, exclude_set, current_proxy_ip, current_protocol, vn_proxies, logger, i, channels
-                )
+                if use_auto_proxy:
+                    driver, current_proxy_ip, current_protocol, i, consecutive_fails = _handle_proxy_exhaustion(
+                        driver, platform, exclude_set, current_proxy_ip, current_protocol, vn_proxies, logger, i, channels
+                    )
+                    if not current_proxy_ip:
+                        while i < len(channels):
+                            rem_ch = channels[i]
+                            if not rem_ch.get('skip') and not rem_ch.get('m3u8_link'):
+                                rem_old = old_links_dict.get(rem_ch['name'], {})
+                                if rem_old.get('url'):
+                                    rem_ch['m3u8_link'] = rem_old['url']
+                                    rem_ch['source'] = 'fallback_only'
+                                else:
+                                    rem_ch['error_msg'] = "Hết Proxy khả dụng"
+                            i += 1
+                        break
+                else:
+                    logger(f"[{platform.upper()}/Scanner] - [REBOOT] - 3 kênh liên tiếp thất bại. Khởi động lại trình duyệt...")
+                    driver = reboot_driver(driver, None, "http")
+                    consecutive_fails = 0
+                    i += 1
             else:
                 i += 1
     return driver
@@ -590,16 +608,19 @@ def _vtv_fallback_from_old_file(old_links_dict, logger):
     logger("[VTV/Fallback] - [START] - Đang khôi phục DOM từ file M3U cũ...")
     vtv_channels = []
     for old_name, old_data in old_links_dict.items():
+        if not old_data.get('url'):
+            continue
         gn_lower = old_data.get('group', '').lower()
         if 'vtv' in gn_lower or 'địa phương' in gn_lower or 'sctv' in gn_lower:
-            if 'vtvcab' in gn_lower or 'one vtv' in gn_lower: continue
+            if 'vtvcab' in gn_lower or 'vtv cab' in gn_lower or 'one vtv' in gn_lower:
+                continue
             
             src_type = 'vtvgo_static' if 'sctv' in gn_lower else 'vtvgo_dynamic'
             vtv_channels.append({
                 'id': 'fallback', 'name': old_name, 'logo': old_data.get('logo', ''),
                 'group_name': old_data.get('group', 'Khác'), 
-                'source': src_type, 'original_source': src_type,
-                'url': '', 'm3u8_link': None, 'error_msg': None, 'skip': False
+                'source': 'fallback_only', 'original_source': src_type,
+                'url': '', 'm3u8_link': old_data['url'], 'error_msg': None, 'skip': False
             })
     logger(f"[VTV/Fallback] - [SUCCESS] - Đã khôi phục {len(vtv_channels)} kênh VTV từ file.")
     return vtv_channels
@@ -640,23 +661,26 @@ def process_vtv_pipeline(old_links_dict, alive_cached, exclude_proxies, vn_proxi
     if not dom_success:
         vtv_channels = _vtv_fallback_from_old_file(old_links_dict, logger)
 
-    # BUSINESS RULE: Tự động sinh 22 kênh SCTV ẩn và nối vào cuối danh sách
-    sctv_mocks = []
-    for i in range(1, 23):
-        sctv_mocks.append({
-            'id': f'sctv{i}', 'name': f'SCTV {i}', 'logo': '',
-            'group_name': 'SCTV', 'source': 'vtvgo_static', 'original_source': 'vtvgo_static',
-            'url': '', 'm3u8_link': None, 'error_msg': None, 'skip': False
-        })
-    
-    existing_names = [ch['name'].upper() for ch in vtv_channels]
-    for mock in sctv_mocks:
-        if mock['name'].upper() not in existing_names:
-            vtv_channels.append(mock)
-            
-    logger(f"[VTV/Pipeline] - [SCTV] - Bơm thành công giả lập 22 kênh SCTV ẩn vào danh sách chờ xử lý.")
+    if dom_success:
+        # BUSINESS RULE: Tự động sinh 22 kênh SCTV ẩn và nối vào cuối danh sách
+        sctv_mocks = []
+        for i in range(1, 23):
+            sctv_mocks.append({
+                'id': f'sctv{i}', 'name': f'SCTV {i}', 'logo': '',
+                'group_name': 'SCTV', 'source': 'vtvgo_static', 'original_source': 'vtvgo_static',
+                'url': '', 'm3u8_link': None, 'error_msg': None, 'skip': False
+            })
+        
+        existing_names = [ch['name'].upper() for ch in vtv_channels]
+        for mock in sctv_mocks:
+            if mock['name'].upper() not in existing_names:
+                vtv_channels.append(mock)
+                
+        logger(f"[VTV/Pipeline] - [SCTV] - Bơm thành công giả lập 22 kênh SCTV ẩn vào danh sách chờ xử lý.")
+    else:
+        logger("[VTV/Pipeline] - [FALLBACK] - Đang dùng danh sách kênh từ file M3U cũ (bỏ qua bơm SCTV giả lập và quét ngầm).")
 
-    if vtv_channels and not vtv_master_link and vtv_channels[0]['source'] != 'fallback_only':
+    if dom_success and vtv_channels and not vtv_master_link:
         vtv1_idx = None
         for idx, ch in enumerate(vtv_channels):
             if ch['name'].upper() == "VTV1":
@@ -670,7 +694,7 @@ def process_vtv_pipeline(old_links_dict, alive_cached, exclude_proxies, vn_proxi
             vtv1_ch['skip'] = False
             vtv_channels.append(vtv1_ch)
 
-    if driver and vtv_channels and vtv_channels[0]['source'] != 'fallback_only':
+    if driver and dom_success and vtv_channels:
         vtv_dynamic = [ch for ch in vtv_channels if ch['source'] == 'vtvgo_dynamic' and not ch.get('skip')]
         if vtv_dynamic:
             logger(f"[VTV/Pipeline] - [START] - Duyệt ngầm {len(vtv_dynamic)} Kênh...")
@@ -803,13 +827,15 @@ def _tv360_fallback_from_old_file(old_links_dict, logger):
     logger("[TV360/Fallback] - [START] - Đang khôi phục DOM từ file M3U cũ...")
     tv360_channels = []
     for old_name, old_data in old_links_dict.items():
+        if not old_data.get('url'):
+            continue
         gn_lower = old_data.get('group', '').lower()
         if 'vĩnh long' in gn_lower or 'thvl' in gn_lower or 'htv' in gn_lower or 'vtv cab' in gn_lower or 'vtvcab' in gn_lower:
             tv360_channels.append({
                 'id': 'fallback', 'name': old_name, 'logo': old_data.get('logo', ''),
                 'group_name': old_data.get('group', 'Khác'), 
-                'source': 'tv360_dynamic', 'original_source': 'tv360_dynamic',
-                'url': '', 'm3u8_link': None, 'error_msg': None, 'skip': False
+                'source': 'fallback_only', 'original_source': 'tv360_dynamic',
+                'url': '', 'm3u8_link': old_data['url'], 'error_msg': None, 'skip': False
             })
     logger(f"[TV360/Fallback] - [SUCCESS] - Đã khôi phục {len(tv360_channels)} kênh TV360 từ file.")
     return tv360_channels
@@ -850,7 +876,7 @@ def process_tv360_pipeline(old_links_dict, alive_cached, exclude_proxies, vn_pro
                 if c['name'] in old_links_dict and old_links_dict[c['name']].get('logo'):
                     c['logo'] = old_links_dict[c['name']]['logo']
 
-    if driver and tv360_channels and tv360_channels[0]['source'] != 'fallback_only':
+    if driver and dom_success and tv360_channels:
         channels_to_scan = [ch for ch in tv360_channels if ch['source'] == 'tv360_dynamic']
         if channels_to_scan:
             logger(f"[TV360/Pipeline] - [START] - Duyệt ngầm {len(channels_to_scan)} Kênh TV360...")

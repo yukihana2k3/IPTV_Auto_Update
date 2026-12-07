@@ -247,10 +247,12 @@ class AllInOneIPTVTool:
 
     def run_update_process(self):
         if not self.headless: self.btn_manual.config(state="disabled")
-        vtv_master, channels_data = self.extract_all_data()
-        if channels_data:
-            generate_m3u(vtv_master, channels_data, self.get_file_path(), self.vn_proxies, self.use_auto_proxy, self.log)
-        if not self.headless: self.btn_manual.config(state="normal")
+        try:
+            vtv_master, channels_data = self.extract_all_data()
+            if channels_data:
+                generate_m3u(vtv_master, channels_data, self.get_file_path(), self.vn_proxies, self.use_auto_proxy, self.log)
+        finally:
+            if not self.headless: self.btn_manual.config(state="normal")
 
     def manual_update(self):
         threading.Thread(target=self.run_update_process, daemon=True).start()
